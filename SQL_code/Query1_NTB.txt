@@ -1,0 +1,154 @@
+---new_to_brand_customers---
+WITH first_brand_touchpoint AS (
+    SELECT
+        user_id,
+        asin_brand,
+        MIN(purchase_dt_utc) AS first_brand_purchase_dt
+    FROM TABLE(EXTEND_TIME_WINDOW('amazon_retail_purchases', 'P365D', 'P0D'))
+    GROUP BY
+        user_id,
+        asin_brand
+),
+
+purchases_in_window AS (
+    SELECT
+        arp.user_id,
+        arp.asin,
+        arp.asin_name,
+        arp.asin_brand,
+        arp.purchase_dt_utc,
+        arp.unit_price * arp.purchase_units_sold AS line_revenue,
+        arp.purchase_units_sold,
+        CASE
+            WHEN fbt.first_brand_purchase_dt = arp.purchase_dt_utc
+            THEN 1
+            ELSE 0
+        END AS is_ntb
+    FROM amazon_retail_purchases AS arp
+    LEFT JOIN first_brand_touchpoint AS fbt
+        ON arp.user_id = fbt.user_id
+        AND arp.asin_brand = fbt.asin_brand
+    WHERE arp.user_id IS NOT NULL
+),
+
+dsp_summary AS (
+    SELECT
+        user_id,
+        SUM(impressions) AS dsp_impressions,
+        SUM(total_cost) / 100000 AS dsp_spend
+    FROM dsp_impressions
+    WHERE user_id IS NOT NULL
+    GROUP BY
+        user_id
+),
+
+asin_summary AS (
+    SELECT
+        p.asin,
+        p.asin_name,
+        p.asin_brand,
+
+        COUNT(DISTINCT p.user_id) AS total_customers,
+        COUNT(DISTINCT CASE WHEN p.is_ntb = 1 THEN p.user_id END) AS ntb_customers,
+
+        SUM(p.line_revenue) AS total_sales,
+        SUM(CASE WHEN p.is_ntb = 1 THEN p.line_revenue ELSE 0 END) AS ntb_sales,
+
+        SUM(p.purchase_units_sold) AS total_units,
+        SUM(CASE WHEN p.is_ntb = 1 THEN p.purchase_units_sold ELSE 0 END) AS ntb_units,
+
+        SUM(COALESCE(d.dsp_impressions, 0)) AS dsp_impressions,
+        SUM(COALESCE(d.dsp_spend, 0)) AS dsp_spend,
+
+        COUNT(DISTINCT CASE 
+            WHEN d.dsp_impressions > 0 
+            THEN p.user_id 
+        END) AS dsp_reached_customers,
+
+        COUNT(DISTINCT CASE 
+            WHEN p.is_ntb = 1 
+             AND d.dsp_impressions > 0 
+            THEN p.user_id 
+        END) AS dsp_ntb_customers,
+
+        SUM(CASE 
+            WHEN p.is_ntb = 1 
+             AND d.dsp_impressions > 0 
+            THEN p.line_revenue 
+            ELSE 0 
+        END) AS dsp_ntb_sales
+
+    FROM purchases_in_window AS p
+    LEFT JOIN dsp_summary AS d
+        ON p.user_id = d.user_id
+    GROUP BY
+        p.asin,
+        p.asin_name,
+        p.asin_brand
+)
+
+SELECT
+    asin,
+    asin_name,
+    asin_brand,
+
+    total_customers,
+    ntb_customers,
+    ROUND(ntb_customers / total_customers, 2) AS ntb_customer_pct,
+
+    total_sales,
+    ntb_sales,
+    ROUND(ntb_sales / total_sales, 2) AS ntb_sales_pct,
+
+    total_units,
+    ntb_units,
+    ROUND(ntb_units / total_units, 2) AS ntb_units_pct,
+
+    dsp_impressions,
+    dsp_spend,
+    dsp_reached_customers,
+
+    dsp_ntb_customers,
+    ROUND(dsp_ntb_customers / total_customers, 2) AS dsp_ntb_customer_pct,
+
+    dsp_ntb_sales,
+    ROUND(dsp_ntb_sales / total_sales, 2) AS dsp_ntb_sales_pct
+
+FROM asin_summary
+
+
+
+---Prompt---
+---Create an Amazon Marketing Cloud (AMC) SQL query that analyzes ASIN-level new-to-brand performance with DSP exposure over a selected reporting period.
+
+---Use AMC date-range selector instead of hardcoded dates for the main reporting window. Use a 365-day extended lookback window to determine each customer’s first purchase date by brand.
+
+---Output one row per ASIN and include:
+
+---ASIN
+---ASIN name
+---ASIN brand
+---Total customers
+---New-to-brand customers
+---New-to-brand customer %
+---Total retail sales
+---New-to-brand sales
+---New-to-brand sales %
+---Total retail units
+---New-to-brand units
+---New-to-brand units %
+---DSP impressions
+---DSP spend
+---DSP reached customers
+---DSP new-to-brand customers
+---DSP new-to-brand customer %
+---DSP new-to-brand sales
+---DSP new-to-brand sales %
+
+---Define new-to-brand customers as customers whose first purchase for the ASIN brand occurred during the selected reporting window.
+
+---Join DSP exposure data at the user level, because the DSP impressions table may not contain ASIN-level fields. Attribute DSP exposure to ASIN purchasers by matching DSP-exposed users to retail purchasers using user_id.
+
+---Use amazon_retail_purchases for retail purchase data and dsp_impressions for DSP exposure and spend. Ensure user_id is not null in all user-level CTEs.
+
+---Calculate DSP spend from total_cost using the correct AMC cost normalization. Avoid hardcoded dates. Output one row per ASIN.

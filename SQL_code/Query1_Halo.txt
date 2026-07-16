@@ -1,0 +1,238 @@
+-- ASIN-Level Cross-Sell / Halo Sales Analysis + DSP Exposure
+-- Date range: use AMC query editor date selector
+-- Output grain: 1 row per entry ASIN
+
+WITH all_purchases AS (
+    SELECT
+        user_id,
+        asin,
+        asin_name,
+        purchase_id,
+        purchase_session_id,
+        purchase_dt_utc,
+        purchase_units_sold,
+        CAST(unit_price AS DOUBLE) * purchase_units_sold AS line_revenue
+    FROM amazon_retail_purchases
+    WHERE user_id IS NOT NULL
+        AND asin IS NOT NULL
+),
+
+first_purchase_per_user_asin AS (
+    SELECT
+        user_id,
+        asin AS entry_asin,
+        asin_name AS entry_asin_name,
+        purchase_id AS entry_purchase_id,
+        purchase_session_id AS entry_session_id,
+        purchase_dt_utc AS entry_dt,
+        ROW_NUMBER() OVER (
+            PARTITION BY user_id, asin
+            ORDER BY purchase_dt_utc
+        ) AS rn
+    FROM all_purchases
+),
+
+entry_purchases AS (
+    SELECT
+        user_id,
+        entry_asin,
+        entry_asin_name,
+        entry_purchase_id,
+        entry_session_id,
+        entry_dt
+    FROM first_purchase_per_user_asin
+    WHERE rn = 1
+),
+
+dsp_clicks_by_request AS (
+    SELECT
+        request_tag,
+        COUNT(*) AS dsp_clicks
+    FROM display_clicks
+    GROUP BY request_tag
+),
+
+dsp_exposure_raw AS (
+    SELECT
+        e.user_id,
+        e.entry_asin,
+        e.entry_asin_name,
+        i.request_tag,
+        i.campaign_id,
+        i.campaign,
+        i.impression_dt_utc,
+        i.impressions,
+        COALESCE(c.dsp_clicks, 0) AS dsp_clicks,
+        i.total_cost / 100000.0 AS dsp_spend
+    FROM entry_purchases e
+    JOIN dsp_impressions i
+        ON e.user_id = i.user_id
+        AND i.impression_dt_utc < e.entry_dt
+        AND SECONDS_BETWEEN(i.impression_dt_utc, e.entry_dt) <= 2592000
+    LEFT JOIN dsp_clicks_by_request c
+        ON i.request_tag = c.request_tag
+),
+
+dsp_customer_level AS (
+    SELECT
+        user_id,
+        entry_asin,
+        MAX(entry_asin_name) AS entry_asin_name,
+        COUNT(DISTINCT request_tag) AS customer_dsp_impression_events,
+        SUM(impressions) AS customer_dsp_impressions,
+        SUM(dsp_clicks) AS customer_dsp_clicks,
+        SUM(dsp_spend) AS customer_dsp_spend,
+        COUNT(DISTINCT campaign_id) AS customer_dsp_campaigns
+    FROM dsp_exposure_raw
+    GROUP BY
+        user_id,
+        entry_asin
+),
+
+dsp_summary AS (
+    SELECT
+        entry_asin AS asin,
+        COUNT(DISTINCT user_id) AS dsp_exposed_customers,
+        SUM(customer_dsp_impression_events) AS dsp_impression_events,
+        SUM(customer_dsp_impressions) AS dsp_impressions,
+        SUM(customer_dsp_clicks) AS dsp_clicks,
+        SUM(customer_dsp_spend) AS dsp_spend,
+        SUM(customer_dsp_campaigns) AS dsp_campaign_count
+    FROM dsp_customer_level
+    GROUP BY entry_asin
+),
+
+halo_sales_raw AS (
+    SELECT
+        e.user_id,
+        e.entry_asin,
+        e.entry_asin_name,
+        p.asin AS halo_asin,
+        p.asin_name AS halo_asin_name,
+        p.purchase_id AS halo_purchase_id,
+        p.purchase_session_id AS halo_session_id,
+        p.purchase_dt_utc AS halo_purchase_dt,
+        p.purchase_units_sold AS halo_units,
+        p.line_revenue AS halo_sales
+    FROM entry_purchases e
+    JOIN all_purchases p
+        ON e.user_id = p.user_id
+        AND p.asin <> e.entry_asin
+        AND p.purchase_dt_utc > e.entry_dt
+        AND SECONDS_BETWEEN(e.entry_dt, p.purchase_dt_utc) <= 2592000
+),
+
+halo_customer_level AS (
+    SELECT
+        user_id,
+        entry_asin,
+        MAX(entry_asin_name) AS entry_asin_name,
+        SUM(halo_sales) AS customer_halo_sales,
+        SUM(halo_units) AS customer_halo_units,
+        COUNT(DISTINCT halo_purchase_id) AS customer_halo_purchases,
+        COUNT(DISTINCT halo_asin) AS customer_halo_asins
+    FROM halo_sales_raw
+    GROUP BY
+        user_id,
+        entry_asin
+),
+
+halo_summary AS (
+    SELECT
+        entry_asin AS asin,
+        MAX(entry_asin_name) AS asin_name,
+        COUNT(DISTINCT user_id) AS halo_customers,
+        SUM(customer_halo_sales) AS halo_sales,
+        SUM(customer_halo_units) AS halo_units,
+        SUM(customer_halo_purchases) AS halo_purchases,
+        SUM(customer_halo_asins) AS halo_asin_count
+    FROM halo_customer_level
+    GROUP BY entry_asin
+)
+
+SELECT
+    h.asin,
+    h.asin_name,
+
+    h.halo_customers,
+    h.halo_sales,
+    h.halo_units,
+    h.halo_purchases,
+    h.halo_asin_count,
+
+    COALESCE(d.dsp_exposed_customers, 0) AS dsp_exposed_customers,
+    COALESCE(d.dsp_impression_events, 0) AS dsp_impression_events,
+    COALESCE(d.dsp_impressions, 0) AS dsp_impressions,
+    COALESCE(d.dsp_clicks, 0) AS dsp_clicks,
+    COALESCE(d.dsp_spend, 0) AS dsp_spend,
+    COALESCE(d.dsp_campaign_count, 0) AS dsp_campaign_count,
+
+    CASE
+        WHEN h.halo_customers > 0
+        THEN h.halo_sales / h.halo_customers
+        ELSE NULL
+    END AS halo_sales_per_customer,
+
+    CASE
+        WHEN h.halo_customers > 0
+        THEN h.halo_units * 1.0 / h.halo_customers
+        ELSE NULL
+    END AS halo_units_per_customer,
+
+    CASE
+        WHEN d.dsp_exposed_customers > 0
+        THEN h.halo_sales / d.dsp_exposed_customers
+        ELSE NULL
+    END AS halo_sales_per_dsp_exposed_customer,
+
+    CASE
+        WHEN d.dsp_spend > 0
+        THEN h.halo_sales / d.dsp_spend
+        ELSE NULL
+    END AS halo_roas
+
+FROM halo_summary h
+LEFT JOIN dsp_summary d
+    ON h.asin = d.asin
+
+
+---Create an Amazon Marketing Cloud (AMC) SQL query that analyzes ASIN-level cross-sell / halo sales performance with DSP exposure data over the selected AMC query editor date range.
+
+---Use the AMC date-range selector instead of hardcoded dates.
+
+---Output one row per entry ASIN and include:
+
+---Entry ASIN
+---Entry ASIN name
+---Halo customers
+---Halo sales
+---Halo units
+---Halo purchases
+---Halo ASIN count
+---Halo sales per customer
+---Halo units per customer
+---DSP exposed customers
+---DSP impression events
+---DSP impressions
+---DSP clicks
+---DSP spend
+---DSP campaign count
+---Halo sales per DSP-exposed customer
+---Halo ROAS
+
+---Define each entry ASIN as the customer’s first purchase of that ASIN during the selected period.
+
+---Measure halo / cross-sell sales as purchases of other ASINs by the same customer after the entry ASIN purchase and within 30 days of the entry purchase.
+
+---Exclude the entry ASIN itself from halo sales.
+
+---Add DSP exposure data by identifying DSP impressions that occurred before the entry ASIN purchase and within 30 days before the entry purchase.
+
+---Join DSP clicks to impressions using request_tag where available.
+
+---Aggregate DSP impressions, clicks, spend, and campaign count at the customer-entry-ASIN level first, then summarize to one row per entry ASIN.
+
+---Calculate DSP spend using the standard AMC DSP cost scaling if needed.
+
+---Ensure the query avoids double-counting by aggregating at the customer level before summarizing to ASIN level.
+--------------------------------------------

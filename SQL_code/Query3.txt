@@ -1,0 +1,154 @@
+-- Purpose: ASIN-level retention and churn analysis
+-- Churn Window: 1 year
+-- Date_Ramge: 2025.5.1-3036.4.30, adjust the date range using the Date Range selector in the query editor
+
+WITH all_purchases AS (
+    SELECT
+        user_id,
+        asin,
+        asin_name,
+        purchase_id,
+        purchase_date_utc,
+        unit_price * purchase_units_sold AS line_revenue
+    FROM TABLE(EXTEND_TIME_WINDOW('amazon_retail_purchases', 'P0D', 'P180D'))
+    WHERE user_id IS NOT NULL
+      AND asin IS NOT NULL
+),
+
+first_purchase AS (
+    SELECT
+        user_id,
+        asin,
+        MAX(asin_name) AS asin_name,
+        MIN(purchase_date_utc) AS first_purchase_date,
+        SUM(line_revenue) AS total_revenue,
+        COUNT(DISTINCT purchase_id) AS total_orders
+    FROM all_purchases
+    WHERE purchase_date_utc >= BUILT_IN_PARAMETER('TIME_WINDOW_START')
+      AND purchase_date_utc <  BUILT_IN_PARAMETER('TIME_WINDOW_END')
+    GROUP BY user_id, asin
+),
+
+unique_first_purchase AS (
+    SELECT *
+    FROM first_purchase
+    WHERE SECONDS_BETWEEN(
+        first_purchase_date,
+        BUILT_IN_PARAMETER('TIME_WINDOW_END')
+    ) >= 15552000
+),
+
+future_purchases AS (
+    SELECT DISTINCT
+        efp.user_id,
+        efp.asin
+    FROM unique_first_purchase efp
+    JOIN all_purchases ap
+        ON efp.user_id = ap.user_id
+       AND efp.asin = ap.asin
+       AND ap.purchase_date_utc > efp.first_purchase_date
+       AND SECONDS_BETWEEN(
+            efp.first_purchase_date,
+            ap.purchase_date_utc
+       ) <= 15552000
+),
+
+customer_churn AS (
+    SELECT
+        efp.user_id,
+        efp.asin,
+        efp.asin_name,
+        efp.total_revenue,
+        efp.total_orders,
+        CASE
+            WHEN fut.user_id IS NULL THEN 1
+            ELSE 0
+        END AS is_churned_180d,
+        CASE
+            WHEN fut.user_id IS NOT NULL THEN 1
+            ELSE 0
+        END AS is_retained_180d,
+        CASE
+            WHEN efp.total_orders = 1
+             AND fut.user_id IS NULL THEN 1
+            ELSE 0
+        END AS is_one_purchase_churn
+    FROM unique_first_purchase efp
+    LEFT JOIN future_purchases fut
+        ON efp.user_id = fut.user_id
+       AND efp.asin = fut.asin
+),
+
+asin_churn AS (
+    SELECT
+        asin,
+        MAX(asin_name) AS asin_name,
+        COUNT(DISTINCT user_id) AS unique_customers,
+        COUNT(DISTINCT CASE WHEN is_retained_180d = 1 THEN user_id END) AS repeat_customers_180d,
+        COUNT(DISTINCT CASE WHEN is_churned_180d = 1 THEN user_id END) AS churned_180d_customers,
+        COUNT(DISTINCT CASE WHEN is_one_purchase_churn = 1 THEN user_id END) AS one_purchase_churn_customers,
+        SUM(total_revenue) AS total_sales_from_unique_customers,
+        AVG(total_revenue) AS avg_sales_per_unique_customer
+    FROM customer_churn
+    GROUP BY asin
+)
+
+SELECT
+    ac.asin,
+    ac.asin_name,
+
+    ac.unique_customers,
+    ac.repeat_customers_180d,
+    ac.churned_180d_customers,
+    ac.one_purchase_churn_customers,
+
+    ROUND(
+        ac.repeat_customers_180d * 1.0 / NULLIF(ac.unique_customers, 0),
+        4
+    ) AS retention_rate_180d,
+
+    ROUND(
+        ac.churned_180d_customers * 1.0 / NULLIF(ac.unique_customers, 0),
+        4
+    ) AS churn_rate_180d,
+
+    ROUND(
+        ac.one_purchase_churn_customers * 1.0 / NULLIF(ac.unique_customers, 0),
+        4
+    ) AS one_purchase_churn_rate,
+
+    ROUND(ac.avg_sales_per_unique_customer, 2) AS avg_sales_per_unique_customer
+
+FROM asin_churn ac;
+
+--------Prompt------
+---Create an Amazon Marketing Cloud (AMC) SQL query that analyzes ASIN-level retention and churn over a selected date range using the AMC date-range selector instead of hardcoded dates.
+
+---Use `amazon_retail_purchases` as the retail purchase source and extend the purchase lookforward window so repeat purchases can be detected after the initial purchase.
+
+---Output one row per ASIN and include:
+
+---ASIN
+---ASIN name
+---Unique customers
+---Repeat customers within 180 days
+---Churned customers within 180 days
+---One-purchase churn customers
+---180-day retention rate
+---180-day churn rate
+---One-purchase churn rate
+---Average sales per unique customer
+
+---Logic requirements:
+
+---Identify each customer's first purchase date for each ASIN within the selected AMC date range.
+---Include only customers whose first purchase has at least 180 days of observable follow-up time before the end of the selected date range.
+---Classify a customer as retained if they make another purchase of the same ASIN within 180 days after their first purchase.
+---Classify a customer as churned if they do not make another purchase of the same ASIN within 180 days after their first purchase.
+---Classify a customer as one-purchase churn if they had only one order for that ASIN and did not make a repeat purchase within 180 days.
+---Calculate retention rate as repeat customers divided by unique customers.
+---Calculate churn rate as churned customers divided by unique customers.
+---Calculate one-purchase churn rate as one-purchase churn customers divided by unique customers.
+--Calculate average sales per unique customer based on total retail revenue from each customer's purchases of that ASIN.
+
+----Use AMC-compatible SQL syntax, including `BUILT_IN_PARAMETER('TIME_WINDOW_START')` and `BUILT_IN_PARAMETER('TIME_WINDOW_END')`. Output one row per ASIN.

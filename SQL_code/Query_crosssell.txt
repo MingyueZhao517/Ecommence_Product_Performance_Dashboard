@@ -1,0 +1,148 @@
+WITH sa_traffic AS (
+    SELECT
+        event_id,
+        creative_asin                   AS advertised_asin,
+        campaign,
+        campaign_id_string
+    FROM sponsored_ads_traffic
+    WHERE ad_product_type IN ('sponsored_products', 'sponsored_display')
+      AND creative_asin IS NOT NULL
+    GROUP BY 1, 2, 3, 4
+),
+
+attr_events AS (
+    SELECT
+        traffic_event_id,
+        tracked_asin                        AS purchased_asin,
+        user_id,
+        SUM(total_purchases)                AS total_purchases,
+        SUM(total_units_sold)               AS total_units_sold,
+        SUM(total_product_sales)            AS total_product_sales,
+        SUM(total_purchases_clicks)         AS click_purchases,
+        SUM(total_units_sold_clicks)        AS click_units,
+        SUM(total_product_sales_clicks)     AS click_sales,
+        SUM(total_purchases_views)          AS view_purchases,
+        SUM(total_units_sold_views)         AS view_units,
+        SUM(total_product_sales_views)      AS view_sales
+    FROM amazon_attributed_events_by_traffic_time
+    WHERE tracked_asin IS NOT NULL
+      AND user_id IS NOT NULL
+      AND conversion_event_category = 'purchase'
+      AND ad_product_type IN ('sponsored_products', 'sponsored_display')
+    GROUP BY 1, 2, 3
+),
+
+paired AS (
+    SELECT
+        t.campaign,
+        t.advertised_asin,
+        a.purchased_asin,
+        a.user_id,
+        a.total_purchases,
+        a.total_units_sold,
+        a.total_product_sales,
+        a.click_purchases,
+        a.click_units,
+        a.click_sales,
+        a.view_purchases,
+        a.view_units,
+        a.view_sales
+    FROM attr_events        AS a
+    JOIN sa_traffic         AS t
+      ON a.traffic_event_id = t.event_id
+),
+
+pair_agg AS (
+    SELECT
+        campaign,
+        advertised_asin,
+        purchased_asin,
+        COUNT(DISTINCT user_id)                                             AS unique_customers,
+        SUM(total_purchases)                                                AS total_purchases,
+        SUM(total_units_sold)                                               AS total_units_sold,
+        SUM(total_product_sales)                                            AS total_attributed_sales,
+        COUNT(DISTINCT CASE WHEN click_purchases > 0 THEN user_id END)      AS click_customers,
+        SUM(click_purchases)                                                AS click_purchases,
+        SUM(click_units)                                                    AS click_units,
+        SUM(click_sales)                                                    AS click_sales,
+        COUNT(DISTINCT CASE WHEN view_purchases > 0 THEN user_id END)       AS view_customers,
+        SUM(view_purchases)                                                 AS view_purchases,
+        SUM(view_units)                                                     AS view_units,
+        SUM(view_sales)                                                     AS view_sales
+    FROM paired
+    GROUP BY 1, 2, 3
+),
+
+adv_totals AS (
+    SELECT
+        campaign,
+        advertised_asin,
+        SUM(total_attributed_sales)     AS total_adv_asin_sales
+    FROM pair_agg
+    GROUP BY 1, 2
+),
+
+asin_names AS (
+    SELECT
+        asin,
+        MIN(asin_name)                  AS product_name
+    FROM amazon_retail_purchases
+    WHERE asin IS NOT NULL
+      AND asin_name IS NOT NULL
+    GROUP BY 1
+)
+
+SELECT
+    p.campaign,
+    p.advertised_asin,
+    COALESCE(n1.product_name, 'Unknown') AS advertised_product_name,
+    p.purchased_asin,
+    COALESCE(n2.product_name, 'Unknown') AS purchased_product_name,
+    CASE
+        WHEN p.advertised_asin = p.purchased_asin THEN 'Same Product'
+        ELSE 'Cross-Sell'
+    END                                  AS purchase_type,
+    SUM(p.unique_customers)              AS unique_customers,
+    SUM(p.total_purchases)               AS total_attributed_purchases,
+    SUM(p.total_units_sold)              AS total_attributed_units,
+    SUM(p.total_attributed_sales)        AS total_attributed_sales,
+    SUM(p.click_customers)               AS click_attributed_customers,
+    SUM(p.click_purchases)               AS click_attributed_purchases,
+    SUM(p.click_units)                   AS click_attributed_units,
+    SUM(p.click_sales)                   AS click_attributed_sales,
+    SUM(p.view_customers)                AS view_attributed_customers,
+    SUM(p.view_purchases)                AS view_attributed_purchases,
+    SUM(p.view_units)                    AS view_attributed_units,
+    SUM(p.view_sales)                    AS view_attributed_sales,
+    SUM(
+        CASE WHEN p.advertised_asin <> p.purchased_asin
+             THEN p.total_attributed_sales ELSE 0 END
+    )                                    AS cross_sell_sales,
+    SUM(
+        CASE WHEN p.advertised_asin <> p.purchased_asin
+             THEN p.unique_customers ELSE 0 END
+    )                                    AS cross_sell_customers,
+    CASE
+        WHEN p.advertised_asin <> p.purchased_asin
+             AND SUM(d.total_adv_asin_sales) > 0
+        THEN ROUND(
+            SUM(p.total_attributed_sales) * 100.0 / SUM(d.total_adv_asin_sales),
+            2
+        )
+        ELSE 0
+    END                                  AS cross_sell_sales_pct_of_adv_asin
+FROM pair_agg               AS p
+LEFT JOIN adv_totals        AS d  ON  p.campaign        = d.campaign
+                                  AND p.advertised_asin = d.advertised_asin
+LEFT JOIN asin_names        AS n1 ON p.advertised_asin  = n1.asin
+LEFT JOIN asin_names        AS n2 ON p.purchased_asin   = n2.asin
+GROUP BY
+    p.campaign,
+    p.advertised_asin,
+    COALESCE(n1.product_name, 'Unknown'),
+    p.purchased_asin,
+    COALESCE(n2.product_name, 'Unknown'),
+    CASE
+        WHEN p.advertised_asin = p.purchased_asin THEN 'Same Product'
+        ELSE 'Cross-Sell'
+    END

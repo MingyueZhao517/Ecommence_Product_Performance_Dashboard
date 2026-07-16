@@ -1,0 +1,229 @@
+-- ASIN-Level 30-Day Performance Analysis with Sponsored Ads + DSP
+-- Date range: use AMC query editor date selector
+-- Output grain: 1 row per ASIN
+
+WITH sponsored_traffic AS (
+    SELECT
+        campaign_id_string,
+        SUM(spend / 100000000.0) AS sponsored_ad_spend,
+        SUM(clicks) AS sponsored_clicks,
+        SUM(impressions) AS sponsored_impressions
+    FROM sponsored_ads_traffic
+    GROUP BY
+        campaign_id_string
+),
+
+dsp_traffic AS (
+    SELECT
+        campaign_id_string,
+        SUM(total_cost / 100000.0) AS dsp_ad_spend,
+        SUM(impressions) AS dsp_impressions
+    FROM dsp_impressions
+    GROUP BY
+        campaign_id_string
+),
+
+ad_attributed_metrics AS (
+    SELECT
+        tracked_asin AS asin,
+        campaign_id_string,
+        SUM(CAST(product_sales AS DOUBLE)) AS ad_attributed_sales,
+        SUM(purchases) AS ad_attributed_purchases,
+        SUM(units_sold) AS ad_attributed_units
+    FROM amazon_attributed_events_by_traffic_time
+    WHERE tracked_asin IS NOT NULL
+        AND conversion_event_category = 'purchase'
+    GROUP BY
+        tracked_asin,
+        campaign_id_string
+),
+
+campaign_asin_sales AS (
+    SELECT
+        asin,
+        campaign_id_string,
+        ad_attributed_sales,
+        ad_attributed_purchases,
+        ad_attributed_units,
+        SUM(ad_attributed_sales) OVER (
+            PARTITION BY campaign_id_string
+        ) AS campaign_total_ad_sales
+    FROM ad_attributed_metrics
+),
+
+allocated_ad_metrics AS (
+    SELECT
+        cas.asin,
+
+        SUM(
+            CASE
+                WHEN cas.campaign_total_ad_sales > 0
+                THEN COALESCE(st.sponsored_ad_spend, 0)
+                    * cas.ad_attributed_sales
+                    / cas.campaign_total_ad_sales
+                ELSE 0
+            END
+        ) AS sponsored_ad_spend,
+
+        SUM(
+            CASE
+                WHEN cas.campaign_total_ad_sales > 0
+                THEN COALESCE(dt.dsp_ad_spend, 0)
+                    * cas.ad_attributed_sales
+                    / cas.campaign_total_ad_sales
+                ELSE 0
+            END
+        ) AS dsp_ad_spend,
+
+        SUM(
+            CASE
+                WHEN cas.campaign_total_ad_sales > 0
+                THEN COALESCE(st.sponsored_clicks, 0)
+                    * cas.ad_attributed_sales
+                    / cas.campaign_total_ad_sales
+                ELSE 0
+            END
+        ) AS allocated_clicks,
+
+        SUM(
+            CASE
+                WHEN cas.campaign_total_ad_sales > 0
+                THEN COALESCE(st.sponsored_impressions, 0)
+                    * cas.ad_attributed_sales
+                    / cas.campaign_total_ad_sales
+                ELSE 0
+            END
+        ) AS sponsored_allocated_impressions,
+
+        SUM(
+            CASE
+                WHEN cas.campaign_total_ad_sales > 0
+                THEN COALESCE(dt.dsp_impressions, 0)
+                    * cas.ad_attributed_sales
+                    / cas.campaign_total_ad_sales
+                ELSE 0
+            END
+        ) AS dsp_allocated_impressions,
+
+        SUM(cas.ad_attributed_sales) AS ad_attributed_sales,
+        SUM(cas.ad_attributed_purchases) AS ad_attributed_purchases,
+        SUM(cas.ad_attributed_units) AS ad_attributed_units
+
+    FROM campaign_asin_sales cas
+    LEFT JOIN sponsored_traffic st
+        ON cas.campaign_id_string = st.campaign_id_string
+    LEFT JOIN dsp_traffic dt
+        ON cas.campaign_id_string = dt.campaign_id_string
+    GROUP BY
+        cas.asin
+),
+
+retail_sales AS (
+    SELECT
+        asin,
+        MAX(asin_name) AS asin_name,
+        COUNT(DISTINCT user_id) AS unique_customers,
+        COUNT(DISTINCT purchase_id) AS total_retail_purchases,
+        SUM(CAST(unit_price AS DOUBLE) * purchase_units_sold) AS total_retail_sales,
+        SUM(purchase_units_sold) AS total_retail_units
+    FROM amazon_retail_purchases
+    WHERE asin IS NOT NULL
+    GROUP BY
+        asin
+),
+
+asin_base AS (
+    SELECT asin FROM retail_sales
+    UNION
+    SELECT asin FROM allocated_ad_metrics
+)
+
+SELECT
+    ab.asin,
+    rs.asin_name,
+
+    COALESCE(rs.unique_customers, 0) AS unique_customers,
+
+    COALESCE(aam.sponsored_ad_spend, 0) AS sponsored_ad_spend,
+    COALESCE(aam.dsp_ad_spend, 0) AS dsp_ad_spend,
+
+    COALESCE(aam.sponsored_ad_spend, 0)
+        + COALESCE(aam.dsp_ad_spend, 0) AS total_ad_spend,
+
+    COALESCE(aam.ad_attributed_sales, 0) AS ad_attributed_sales,
+
+    COALESCE(rs.total_retail_sales, 0)
+        - COALESCE(aam.ad_attributed_sales, 0) AS organic_sales,
+
+    COALESCE(rs.total_retail_sales, 0) AS total_retail_sales,
+
+    CASE
+        WHEN COALESCE(rs.total_retail_sales, 0) > 0
+        THEN (
+            COALESCE(aam.sponsored_ad_spend, 0)
+            + COALESCE(aam.dsp_ad_spend, 0)
+        ) / rs.total_retail_sales
+        ELSE NULL
+    END AS tacos,
+
+    CASE
+        WHEN COALESCE(aam.allocated_clicks, 0) > 0
+        THEN COALESCE(aam.ad_attributed_purchases, 0) / aam.allocated_clicks
+        ELSE NULL
+    END AS conversion_rate,
+
+    -- optional QA columns
+    COALESCE(rs.total_retail_purchases, 0) AS total_retail_purchases,
+    COALESCE(rs.total_retail_units, 0) AS total_retail_units,
+    COALESCE(aam.ad_attributed_purchases, 0) AS ad_attributed_purchases,
+    COALESCE(aam.ad_attributed_units, 0) AS ad_attributed_units,
+    COALESCE(aam.allocated_clicks, 0) AS allocated_clicks,
+    COALESCE(aam.sponsored_allocated_impressions, 0) AS sponsored_allocated_impressions,
+    COALESCE(aam.dsp_allocated_impressions, 0) AS dsp_allocated_impressions,
+    COALESCE(aam.sponsored_allocated_impressions, 0)
+        + COALESCE(aam.dsp_allocated_impressions, 0) AS allocated_impressions
+
+FROM asin_base ab
+LEFT JOIN retail_sales rs
+    ON ab.asin = rs.asin
+LEFT JOIN allocated_ad_metrics aam
+    ON ab.asin = aam.asin
+
+-----Prompt-------
+---Create an Amazon Marketing Cloud (AMC) SQL query that analyzes ASIN-level performance over a selected 30-day period. Use the AMC query editor date-range selector instead of hardcoded dates.
+
+---Output one row per ASIN and include:
+
+---ASIN
+---ASIN name
+---Unique customers
+---Sponsored ad spend
+---DSP ad spend
+---Total ad spend
+---Ad-attributed sales
+---Organic sales
+---Total retail sales
+---TACoS
+---Conversion rate
+---Total retail purchases
+---Total retail units
+---Ad-attributed purchases
+---Ad-attributed units
+---Allocated clicks
+---Sponsored allocated impressions
+---DSP allocated impressions
+---Total allocated impressions
+
+---Use `sponsored_ads_traffic` for sponsored ads spend, clicks, and impressions. Use DSP impression data for DSP spend and impressions. Use `amazon_attributed_events_by_traffic_time` for ad-attributed sales, purchases, and units by tracked ASIN. Use `amazon_retail_purchases` for total retail sales, retail purchases, retail units, unique customers, and ASIN name.
+
+---Allocate campaign-level sponsored spend, sponsored clicks, sponsored impressions, DSP spend, and DSP impressions to ASINs proportionally based on each ASIN’s share of campaign-level ad-attributed sales.
+
+---Calculate:
+
+---Organic sales = total retail sales - ad-attributed sales
+---Total ad spend = sponsored ad spend + DSP ad spend
+---TACoS = total ad spend / total retail sales
+---Conversion rate = ad-attributed purchases / allocated clicks
+
+---Make the query modular using CTEs and ensure the final output grain is exactly one row per ASIN.
+

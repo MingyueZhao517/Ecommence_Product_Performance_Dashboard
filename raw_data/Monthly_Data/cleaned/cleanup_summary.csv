@@ -1,0 +1,21 @@
+file,source_folder,month,dataset_type,original_rows,removed_blank_asin_rows,remaining_rows,unique_asins
+2026_01.csv,Monthly_Data,2026-01,base,184,38,146,146
+2026_01_Halo.csv,Monthly_Data,2026-01,halo,69,29,40,40
+2026_01_NTB.csv,Monthly_Data,2026-01,ntb,374,21,353,353
+2026_02.csv,Monthly_Data,2026-02,base,174,39,135,135
+2026_02_Halo.csv,Monthly_Data,2026-02,halo,65,45,20,20
+2026_02_NTB.csv,Monthly_Data,2026-02,ntb,364,18,346,346
+2026_03.csv,Monthly_Data,2026-03,base,168,35,133,133
+2026_03_Halo.csv,Monthly_Data,2026-03,halo,72,41,31,31
+2026_03_NTB.csv,Monthly_Data,2026-03,ntb,356,22,334,334
+2026_04.csv,Monthly_Data,2026-04,base,174,40,134,134
+2026_04_Halo.csv,Monthly_Data,2026-04,halo,75,49,26,26
+2026_04_NTB.csv,Monthly_Data,2026-04,ntb,340,27,313,313
+2026_05.csv,Monthly_Data,2026-05,base,173,37,136,136
+2026_05_Halo.csv,Monthly_Data,2026-05,halo,56,29,27,27
+2026_05_NTB.csv,Monthly_Data,2026-05,ntb,300,25,275,275
+2026_06.csv,Monthly_Data,2026-06,base,167,39,128,128
+2026_06_Halo.csv,Monthly_Data,2026-06,halo,77,43,34,34
+2026_06_NTB.csv,Monthly_Data,2026-06,ntb,259,16,243,243
+2026.1.1-2026.6.30.csv,Quarterly_Data,2026-01-01 to 2026-06-30,quarterly,198,20,178,178
+2025.5-2026.4.csv,Yearly_Data,2025-05 to 2026-04,yearly,282,45,237,237

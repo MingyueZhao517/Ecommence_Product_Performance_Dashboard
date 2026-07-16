@@ -1,0 +1,332 @@
+-- ============================================================
+-- 180-day evolution
+-- Subscribe & Save + Repeat Purchase Rate
+--
+-- Run this with a 180-day AMC time window.
+-- first_90_days = first half of selected window
+-- last_90_days  = second half of selected window
+-- ============================================================
+
+WITH sns_events AS (
+    SELECT
+        tracked_item AS asin,
+        user_id,
+        sns_subscription_id,
+        event_subtype,
+        event_date_utc,
+        COALESCE(total_product_sales, 0) AS total_product_sales,
+        COALESCE(conversions, 0) AS conversions,
+        CASE
+            WHEN SECONDS_BETWEEN(
+                BUILT_IN_PARAMETER('TIME_WINDOW_START'),
+                event_date_utc
+            ) < 90 * 86400
+                THEN 'first_90_days'
+            ELSE 'last_90_days'
+        END AS time_bucket
+    FROM conversions_all
+    WHERE event_subtype IN (
+        'snsSubscription',
+        'firstSnSOrder',
+        'repeatSnSOrder'
+    )
+      AND tracked_item IS NOT NULL
+      AND user_id IS NOT NULL
+      AND event_date_utc IS NOT NULL
+),
+
+sns_period_metrics AS (
+    SELECT
+        asin,
+        time_bucket,
+
+        SUM(total_product_sales) AS sns_sales,
+
+        COUNT(DISTINCT CASE
+            WHEN event_subtype = 'snsSubscription' THEN user_id
+        END) AS new_sns_subscribers,
+
+        COUNT(DISTINCT user_id) AS sns_customers,
+
+        COUNT(DISTINCT CASE
+            WHEN event_subtype = 'repeatSnSOrder' THEN user_id
+        END) AS sns_repeat_order_customers
+
+    FROM sns_events
+    GROUP BY
+        asin,
+        time_bucket
+),
+
+sns_pivoted AS (
+    SELECT
+        asin,
+
+        MAX(CASE WHEN time_bucket = 'first_90_days' THEN sns_sales END) AS p1_sns_sales,
+        MAX(CASE WHEN time_bucket = 'last_90_days'  THEN sns_sales END) AS p2_sns_sales,
+
+        MAX(CASE WHEN time_bucket = 'first_90_days' THEN new_sns_subscribers END) AS p1_new_sns_subscribers,
+        MAX(CASE WHEN time_bucket = 'last_90_days'  THEN new_sns_subscribers END) AS p2_new_sns_subscribers,
+
+        MAX(CASE WHEN time_bucket = 'first_90_days' THEN sns_customers END) AS p1_sns_customers,
+        MAX(CASE WHEN time_bucket = 'last_90_days'  THEN sns_customers END) AS p2_sns_customers,
+
+        MAX(CASE WHEN time_bucket = 'first_90_days' THEN sns_repeat_order_customers END) AS p1_sns_repeat_order_customers,
+        MAX(CASE WHEN time_bucket = 'last_90_days'  THEN sns_repeat_order_customers END) AS p2_sns_repeat_order_customers
+
+    FROM sns_period_metrics
+    GROUP BY asin
+),
+
+all_purchases AS (
+    SELECT
+        user_id,
+        asin,
+        asin_name,
+        purchase_id,
+        purchase_date_utc
+    FROM amazon_retail_purchases
+    WHERE user_id IS NOT NULL
+      AND asin IS NOT NULL
+      AND purchase_id IS NOT NULL
+      AND purchase_date_utc IS NOT NULL
+),
+
+purchases_tagged AS (
+    SELECT
+        user_id,
+        asin,
+        asin_name,
+        purchase_id,
+        purchase_date_utc,
+        CASE
+            WHEN SECONDS_BETWEEN(
+                BUILT_IN_PARAMETER('TIME_WINDOW_START'),
+                purchase_date_utc
+            ) < 90 * 86400
+                THEN 'first_90_days'
+            ELSE 'last_90_days'
+        END AS time_bucket
+    FROM all_purchases
+),
+
+customer_asin_period AS (
+    SELECT
+        user_id,
+        asin,
+        MAX(asin_name) AS asin_name,
+        time_bucket,
+        COUNT(DISTINCT purchase_id) AS order_count
+    FROM purchases_tagged
+    GROUP BY
+        user_id,
+        asin,
+        time_bucket
+),
+
+purchase_period_metrics AS (
+    SELECT
+        asin,
+        MAX(asin_name) AS asin_name,
+        time_bucket,
+
+        COUNT(DISTINCT user_id) AS total_buyers,
+
+        COUNT(DISTINCT CASE
+            WHEN order_count >= 2 THEN user_id
+        END) AS repeat_buyers
+
+    FROM customer_asin_period
+    GROUP BY
+        asin,
+        time_bucket
+),
+
+purchase_pivoted AS (
+    SELECT
+        asin,
+        MAX(asin_name) AS asin_name,
+
+        MAX(CASE WHEN time_bucket = 'first_90_days' THEN total_buyers END) AS p1_total_buyers,
+        MAX(CASE WHEN time_bucket = 'last_90_days'  THEN total_buyers END) AS p2_total_buyers,
+
+        MAX(CASE WHEN time_bucket = 'first_90_days' THEN repeat_buyers END) AS p1_repeat_buyers,
+        MAX(CASE WHEN time_bucket = 'last_90_days'  THEN repeat_buyers END) AS p2_repeat_buyers
+
+    FROM purchase_period_metrics
+    GROUP BY asin
+),
+
+asin_base AS (
+    SELECT asin FROM sns_pivoted
+    UNION
+    SELECT asin FROM purchase_pivoted
+)
+
+SELECT
+    b.asin,
+    p.asin_name,
+
+    -- ========================================================
+    -- SnS Sales Evolution
+    -- ========================================================
+
+    COALESCE(s.p1_sns_sales, 0) AS first_90d_sns_sales,
+    COALESCE(s.p2_sns_sales, 0) AS last_90d_sns_sales,
+
+    CASE
+        WHEN COALESCE(s.p1_sns_sales, 0) = 0 THEN NULL
+        ELSE ROUND(
+            (
+                COALESCE(s.p2_sns_sales, 0)
+                - COALESCE(s.p1_sns_sales, 0)
+            ) * 1.0 / s.p1_sns_sales,
+            4
+        )
+    END AS sns_sales_growth_rate,
+
+    -- ========================================================
+    -- New SnS Subscriber Evolution
+    -- ========================================================
+
+    COALESCE(s.p1_new_sns_subscribers, 0) AS first_90d_new_sns_subscribers,
+    COALESCE(s.p2_new_sns_subscribers, 0) AS last_90d_new_sns_subscribers,
+
+    CASE
+        WHEN COALESCE(s.p1_new_sns_subscribers, 0) = 0 THEN NULL
+        ELSE ROUND(
+            (
+                COALESCE(s.p2_new_sns_subscribers, 0)
+                - COALESCE(s.p1_new_sns_subscribers, 0)
+            ) * 1.0 / s.p1_new_sns_subscribers,
+            4
+        )
+    END AS new_sns_subscriber_growth_rate,
+
+    -- ========================================================
+    -- SnS Repeat Order Customer Rate Evolution
+    -- decimal rate, not percentage
+    -- example: 0.6415 = 64.15%
+    -- ========================================================
+
+    ROUND(
+        COALESCE(s.p1_sns_repeat_order_customers, 0) * 1.0
+        / NULLIF(s.p1_sns_customers, 0),
+        4
+    ) AS first_90d_sns_repeat_order_customer_rate,
+
+    ROUND(
+        COALESCE(s.p2_sns_repeat_order_customers, 0) * 1.0
+        / NULLIF(s.p2_sns_customers, 0),
+        4
+    ) AS last_90d_sns_repeat_order_customer_rate,
+
+    ROUND(
+        COALESCE(s.p2_sns_repeat_order_customers, 0) * 1.0
+            / NULLIF(s.p2_sns_customers, 0)
+        -
+        COALESCE(s.p1_sns_repeat_order_customers, 0) * 1.0
+            / NULLIF(s.p1_sns_customers, 0),
+        4
+    ) AS sns_repeat_order_customer_rate_change,
+
+    -- ========================================================
+    -- Overall Retail Buyer Base
+    -- ========================================================
+
+    COALESCE(p.p1_total_buyers, 0) AS first_90d_total_buyers,
+    COALESCE(p.p2_total_buyers, 0) AS last_90d_total_buyers,
+
+    -- ========================================================
+    -- Overall Retail Repeat Buyer Rate Evolution
+    -- decimal rate, not percentage
+    -- example: 0.0933 = 9.33%
+    -- ========================================================
+
+    ROUND(
+        COALESCE(p.p1_repeat_buyers, 0) * 1.0
+        / NULLIF(p.p1_total_buyers, 0),
+        4
+    ) AS first_90d_repeat_buyer_rate,
+
+    ROUND(
+        COALESCE(p.p2_repeat_buyers, 0) * 1.0
+        / NULLIF(p.p2_total_buyers, 0),
+        4
+    ) AS last_90d_repeat_buyer_rate,
+
+    ROUND(
+        COALESCE(p.p2_repeat_buyers, 0) * 1.0
+            / NULLIF(p.p2_total_buyers, 0)
+        -
+        COALESCE(p.p1_repeat_buyers, 0) * 1.0
+            / NULLIF(p.p1_total_buyers, 0),
+        4
+    ) AS repeat_buyer_rate_change
+
+FROM asin_base b
+LEFT JOIN sns_pivoted s
+    ON b.asin = s.asin
+LEFT JOIN purchase_pivoted p
+    ON b.asin = p.asin
+
+ORDER BY
+    last_90d_sns_sales DESC,
+    last_90d_repeat_buyer_rate DESC
+
+
+
+--------Prompt------
+
+---Create an Amazon Marketing Cloud (AMC) SQL query that analyzes ASIN-level 180-day evolution for Subscribe & Save and repeat purchase behavior.
+
+---Run the query using the AMC date-range selector with a selected 180-day time window. Do not hardcode dates.
+
+---Split the selected 180-day window into two periods:
+
+---first_90_days = first half of the selected window
+---last_90_days = second half of the selected window
+
+---Output one row per ASIN and include:
+
+---ASIN
+---ASIN name
+
+---First 90-day Subscribe & Save sales
+---Last 90-day Subscribe & Save sales
+---Subscribe & Save sales growth rate
+
+---First 90-day new Subscribe & Save subscribers
+---Last 90-day new Subscribe & Save subscribers
+---New Subscribe & Save subscriber growth rate
+
+---First 90-day Subscribe & Save repeat-order customer rate
+---Last 90-day Subscribe & Save repeat-order customer rate
+---Subscribe & Save repeat-order customer rate change
+
+---First 90-day total retail buyers
+---Last 90-day total retail buyers
+
+---First 90-day retail repeat buyer rate
+---Last 90-day retail repeat buyer rate
+---Retail repeat buyer rate change
+
+---Use `conversions_all` for Subscribe & Save events, including:
+
+---`snsSubscription`
+---`firstSnSOrder`
+---`repeatSnSOrder`
+
+---Use `amazon_retail_purchases` for overall retail purchase and repeat buyer behavior.
+
+---Define Subscribe & Save repeat-order customer rate as:
+
+---distinct customers with `repeatSnSOrder` / distinct Subscribe & Save customers
+
+---Define retail repeat buyer rate as:
+
+---distinct customers with 2 or more retail purchases for the ASIN within the period / distinct retail buyers for the ASIN within the period
+
+---Return rates as decimals, not percentages. For example, output `0.6415` for 64.15%.
+
+---Output one row per ASIN and sort by last 90-day Subscribe & Save sales descending, then last 90-day retail repeat buyer rate descending.
